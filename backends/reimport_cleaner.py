@@ -147,7 +147,8 @@ def clean_svg(source_svg, output_svg=None, *, unit="pt", max_report_items=100):
                 layers.append({"id": node.get("id"), "label": label})
 
     if not stylesheets and not animation:
-        for node in reversed(nodes):
+        while nodes:
+            node = nodes.pop()
             if node.tag != SVG + "g" or node.getparent() is None:
                 continue
             parent = node.getparent()
@@ -155,14 +156,18 @@ def clean_svg(source_svg, output_svg=None, *, unit="pt", max_report_items=100):
                     or any(child.tag in KEEP_SCOPED for child in node)):
                 continue
             if not node.attrib:
-                _flatten(node)
                 groups += 1
             elif set(node.attrib) == {"clip-path"} and parent.tag == SVG + "g":
                 clip = CLIP_REF.fullmatch(node.get("clip-path"))
-                if (clip and clip[1] in user_space_clips and parent.get("clip-path") == node.get("clip-path")
+                if not (clip and clip[1] in user_space_clips and parent.get("clip-path") == node.get("clip-path")
                         and parent.get("style") is None):
-                    _flatten(node)
-                    clip_groups += 1
+                    continue
+                clip_groups += 1
+            else:
+                continue
+            # A promoted group may now share a clip with its new parent.
+            nodes.extend(child for child in node if child.tag == SVG + "g")
+            _flatten(node)
 
     if DiskToken.capture(path) != source:
         raise RevisionConflictError("SVG changed during normalization")

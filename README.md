@@ -1,33 +1,43 @@
 # Illustrator Local Agent
 
-在 Windows 上通过 MCP 调用本机 Adobe Illustrator。适合把图形检查、变量换版、外观调整和交付导出拆成可独立调用的步骤。
+[简体中文](README.zh-CN.md)
 
-## 安装
+A local Windows MCP server for Adobe Illustrator. Use its tools to inspect saved artwork, plan revision-pinned edits, produce variants, and verify print deliverables. The compatibility backend uses Windows COM and ExtendScript. An optional Illustrator SDK bridge exposes additional native appearance operations on verified builds.
 
-需要已可正常运行的 Illustrator 2026 和 64 位 Python 3.12。在仓库目录执行：
+## Install in a dedicated environment
 
-```powershell
+Use 64-bit Python 3.12 and a working Adobe Illustrator installation for native artwork edits. From the repository root in PowerShell, create a dedicated environment.
+
+~~~powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+$illustratorPython = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $illustratorPython -m pip install -r requirements.txt
+~~~
 
-在 MCP 客户端加入 stdio 服务器，`command` 指向这个虚拟环境的 Python 绝对路径，`args` 填 `["-X", "utf8", "-B", "C:/path/illustrator_mcp.py"]`。若 Illustrator 安装在其他目录，用服务器环境变量 `ILLUSTRATOR_INSTALL` 指向应用目录。
+Configure the MCP client to launch the absolute Python path with the arguments `-X utf8 -B C:/path/illustrator-local-agent/illustrator_mcp.py`. Set `ILLUSTRATOR_INSTALL` when Illustrator uses a custom installation directory. The client guide has separate environment and ledger paths for Claude Code, Codex, Antigravity, and Cursor. [MCP configuration and manual checks](docs/MCP_CLIENTS.md)
 
-## 操作
+## Workflows
 
-- 用 `illustrator_status` 和 `illustrator_open_document` 建立连接。后续按工具要求传入绝对路径或返回的文档标识。
-- `illustrator_create_datasets` 从 UTF-8 CSV 构造原生变量和数据集，支持文字、显隐和链接图片。
-- `illustrator_inspect_appearance` 读取已保存 AI 中命名对象的复合外观。用返回的 `revision` 和行号调用 `illustrator_edit_appearance`，编辑描边宽度、已有 CMYK 颜色、可切换的显示状态、不透明度或原生 Round Corners 的半径。结果保存为新 AI，保留其他外观记录，并给该对象使用的新图形样式分配独立名称。
-- `illustrator_list_graphic_styles`、`illustrator_apply_graphic_style`、`illustrator_add_round_corners_effect` 和 `illustrator_set_opacity_mask_clip` 可处理整组图形样式、实时圆角与已有蒙版的 Clip。
-- `illustrator_print_preflight` 查看文档色彩空间、链接、实时文字与已安装的 PDF 预设。用 `illustrator_export_artboards` 输出 PNG、JPEG、SVG、EPS、常规 PDF。印前 PDF/X 需要在 Illustrator 的原生 PDF 保存界面选择相应预设并做成品预检。
+- Start with `illustrator_status` and open an authorized copy with `illustrator_open_document`. Pass the returned document identity to edits and exports. Use the updated identity after saving and inspect a preview or reopen the saved copy.
+- Inspect a named object with `illustrator_inspect_appearance`. Pass its `revision` and layer indices to `illustrator_edit_appearance` to change supported stroke widths, CMYK colors, visibility, opacity, or a live Round Corners radius. Graphic style, data set, opacity-mask clip and artboard export tools remain available.
+- Discover the typed `VectorOpPlan` with `ai_discover_ops`. Dry-run edits with `ai_plan_and_validate`. Pin a saved source SHA-256 and use a unique `operation_key` with `ai_apply_plan` or `ai_batch_produce`. On an interrupted request, read `ai_job_status` before taking the next write action.
+- Use `ai_prepress_drc` for work-order checks. Complete an existing PDF/X-4 export with an approved CMYK ICC using `ai_embed_pdfx_icc`, then validate the published PDF and manifest with `ai_verify_deliverable`. `ai_render_diff` measures PDFium pixel changes. `ai_clean_svg_or_audit_reimport` handles supplier SVG normalization and PDF structure comparisons.
 
-逐层编辑路径经 Illustrator 30.0.0 验收。原生测试修改了一个多描边对象的一条描边宽度与 CMYK，以及一个实时圆角参数。另存重开后两个路径仍可编辑，另一条路径的外观和渲染像素保持一致。工具能列出一些没有可编辑参数的第三方效果，出现未知结构时会返回具体原因。
+The earlier Illustrator 30.0.0 desktop acceptance covered selective multi-stroke and live Round Corners edits, separate saved outputs, reopen, and checks on sibling artwork. Consult the evidence matrix for the API, file and application surfaces verified at each phase. [Architecture and evidence matrix](docs/ARCHITECTURE.md)
 
-外观读取与更改需要 Illustrator 保存过的 AI。适配器在副本上提取该版本的原生外观记录，再让 Illustrator 应用、重新渲染和验证保存结果。自定义 SDK、其他版本的文件布局，以及不在返回 `editable` 列表中的参数需要单独验证。
+## Run IllustratorProBench
 
-- [Adobe 外观属性](https://helpx.adobe.com/illustrator/using/appearance-attributes.html)
-- [Adobe Illustrator SDK 入口](https://developer.adobe.com/illustrator/)
-- [Adobe PDF 导出预设](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/adobe-pdf-presets.html)
-- [Adobe 社区的 ExtendScript 外观讨论](https://community.adobe.com/questions-652/is-there-an-official-extendscript-api-to-detect-opacity-masks-live-effects-and-complex-appearances-on-illustrator-objects-without-installing-a-plug-in-1652945)
+The public suite uses 25 fixed work orders across five groups. Run it on Windows with the installed `JapanColor2001Coated.icc` profile available in the Windows color directory or the working directory. The runner creates disposable input and output files in a temporary directory.
 
-上游 Illustrator MCP 与透明度蒙版动作的作者和许可见 `vendor/illustrator/`。PyMuPDF 和其余运行时依赖按各自许可安装。Adobe 应用由用户安装。
+~~~powershell
+$illustratorReport = Join-Path $env:TEMP ("IllustratorProBench-" + [guid]::NewGuid().ToString("n") + ".json")
+& $illustratorPython -B benchmarks/illustrator_pro_bench.py --output $illustratorReport
+~~~
+
+The JSON includes passed counts out of 25, first-attempt and recovery results, local P50/P95 wall time, Python process CPU time, WAL integrity checks, and the separate fault-injection results. It labels each task's offline or simulated evidence. The Illustrator 30.0.0 desktop probes have their own evidence record. [Benchmark inputs and interpretation](docs/ARCHITECTURE.md#illustratorprobench)
+
+## Licenses and native SDK
+
+The vendored Illustrator MCP and opacity-mask action retain their MIT notices. `SBOM.json` records the exact installed Python distributions, SPDX expressions, and wheel notices used for the Phase 4 audit. The runtime audit found zero AGPL declarations and zero PyMuPDF-family distributions. Several packages have their own licenses, including BSD, Apache and the LGPL notice for the `adodbapi` component bundled by pywin32. [Upstream attribution](vendor/illustrator/) · [Python SBOM](SBOM.json)
+
+Build the optional `.aip` with your own official Adobe SDK. Tier 1 requires an exact approved ABI profile. Unavailable or mismatched capabilities select the compatibility backend before dispatch. A possibly executed write requires host-state inspection before further writes. [SDK build and restore instructions](native_plugin/README.md)

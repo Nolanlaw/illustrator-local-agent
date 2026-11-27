@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "illustrator-svg-promoted-duplicate-clip",
+      "title": "Clean separated duplicate SVG clips in a single pass",
+      "severity": "high",
+      "surface": "published-svg",
+      "triggers": ["backends/reimport_cleaner.py", "tests/test_phase4_metamorphic_chaos.py", "benchmarks/fixtures.py"],
+      "command": "python -B -m unittest discover -s tests -p test_phase4_metamorphic_chaos.py -k svg",
+      "timeoutSec": 30,
+      "incidentOrigin": "Removing an attribute-free group promoted a duplicate clip that the bottom-up traversal only flattened on the next call."
+    }
+  ]
+}
