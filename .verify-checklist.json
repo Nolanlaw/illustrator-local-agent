@@ -10,6 +10,16 @@
       "command": "python -B -m unittest discover -s tests -p test_phase4_metamorphic_chaos.py -k svg",
       "timeoutSec": 30,
       "incidentOrigin": "Removing an attribute-free group promoted a duplicate clip that the bottom-up traversal only flattened on the next call."
+    },
+    {
+      "id": "illustrator-pipe-dacl-npfs-attributes",
+      "title": "Named pipe DACL grants 0x0012019B without FILE_CREATE_PIPE_INSTANCE",
+      "severity": "high",
+      "surface": "windows-named-pipe",
+      "triggers": ["native_plugin/src/PipeServer.cpp", "backends/native_pipe.py", "tests/test_phase23_native_pipe.py"],
+      "command": "python -B -m unittest discover -s tests -p test_phase23_native_pipe.py",
+      "timeoutSec": 30,
+      "incidentOrigin": "Real Illustrator 30.0.0 host loading failed CreateFile with ERROR_ACCESS_DENIED (5) when the pipe DACL only granted 0x00100003 without FILE_READ_ATTRIBUTES."
     }
   ]
 }

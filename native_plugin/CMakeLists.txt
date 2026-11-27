@@ -71,6 +71,8 @@ set(PIPL_FILE "${CMAKE_CURRENT_BINARY_DIR}/IllustratorLocalAgent.pipl")
 add_custom_command(OUTPUT "${PIPL_FILE}"
     COMMAND "${ILLUSTRATOR_PIPL_PYTHON}" "${PIPL_TOOL}"
             -input "[{\"name\":\"IllustratorLocalAgent\"}]" -output "${PIPL_FILE}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_BINARY_DIR}/plugin.pipl" "${PIPL_FILE}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     DEPENDS "${PIPL_TOOL}" VERBATIM)
 configure_file(resources/IllustratorLocalAgent.rc.in IllustratorLocalAgent.rc @ONLY)
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/IllustratorLocalAgent.rc"

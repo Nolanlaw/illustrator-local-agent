@@ -44,9 +44,10 @@ OwnedLocal logon_security_descriptor() {
     LPWSTR encoded = nullptr;
     if (!ConvertSidToStringSidW(groups->Groups[0].Sid, &encoded)) throw std::runtime_error("ConvertSidToStringSid");
     OwnedLocal sid(encoded);
-    // A protected DACL for the current logon SID only. The client gets
-    // SYNCHRONIZE, FILE_READ_DATA and FILE_WRITE_DATA, without instance creation.
-    std::wstring acl = L"D:P(A;;0x00100003;;;";
+    // A protected DACL for the current logon SID only. Grants standard pipe
+    // client I/O and attribute query rights (0x0012019B = FILE_GENERIC_READ |
+    // FILE_GENERIC_WRITE without FILE_CREATE_PIPE_INSTANCE 0x00000004).
+    std::wstring acl = L"D:P(A;;0x0012019B;;;";
     acl += encoded;
     acl += L")";
     PSECURITY_DESCRIPTOR descriptor{};

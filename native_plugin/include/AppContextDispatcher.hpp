@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ArtStyleCommands.hpp"
-#include "AIAppContext.h"
+#include "AIContext.h"
 
 #include <windows.h>
 
