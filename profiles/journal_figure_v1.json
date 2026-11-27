@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "journal_figure_v1",
+  "purpose": "Two-column journal figures",
+  "min_bleed_mm": 0.0,
+  "min_stroke_pt": 0.25,
+  "max_tac_percent": null,
+  "min_effective_dpi": 300.0,
+  "min_font_pt": 5.0,
+  "require_embedded_fonts": true,
+  "color_spaces": ["RGB", "CMYK", "GRAY"],
+  "forbid_white_overprint": true,
+  "dieline_layer_hints": [],
+  "specialty_spots": {},
+  "output_intent": null
+}

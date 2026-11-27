@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from PIL import ImageCms
 from pypdf import PdfWriter
-from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, RectangleObject, TextStringObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, RectangleObject, TextStringObject
 
 from core.coords import POINTS_PER_UNIT, Affine, ArtboardCoordinates
 from core.identity import UUIDStatus, capture_identity, resolve_identity
@@ -310,7 +310,9 @@ def write_pdfx(path, *, icc=True, intent=True, bleed=True, font=True, info_versi
                                    OutputConditionIdentifier=TextStringObject("Test sRGB"))
         if icc:
             data = profile if icc is True else icc
-            output_intent[NameObject("/DestOutputProfile")] = stream(writer, data, compress=True)
+            profile_stream = stream(writer, data, compress=True)
+            profile_stream.get_object()[NameObject("/N")] = NumberObject(3)
+            output_intent[NameObject("/DestOutputProfile")] = profile_stream
         writer.root_object[NameObject("/OutputIntents")] = ArrayObject([writer._add_object(output_intent)])
     descriptor = dictionary(Type=NameObject("/FontDescriptor"))
     if font:

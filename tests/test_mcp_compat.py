@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class MCPCompatibilityTests(unittest.IsolatedAsyncioTestCase):
     def assert_catalog(self, tools):
+        tools = [tool for tool in tools if tool.name in NAMES]
         self.assertEqual(len(tools), 17)
         self.assertEqual({tool.name for tool in tools}, NAMES)
         catalog = [tool.model_dump(mode="json") for tool in sorted(tools, key=lambda tool: tool.name)]

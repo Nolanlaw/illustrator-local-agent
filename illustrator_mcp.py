@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import importlib.util
 import json
@@ -16,7 +17,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pythoncom
 import win32com.client
@@ -27,6 +28,18 @@ from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image as PillowImage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from illustrator_appearance import inspect_appearance, patch_appearance
+
+from core.handoff import read_handoff
+from core.plan_jobs import CALLER_SCOPE, apply_plan_job, job_report
+from core.session import DiskToken, RevisionConflictError
+from core.wal import JobLedger
+from ir.schema import VectorOpPlan
+from ir.validator import validate_plan
+from profiles.loader import PROFILE_IDS, load_profile
+from verify.pdfx_checker import check_pdfx
+from verify.pdfx_icc import embed_output_intent_icc
+from verify.prepress_drc import check_pdf, check_scene
+from verify.visual_lvs import compare_pdf_pages
 
 ROOT = Path(__file__).resolve().parent
 INSTALL = Path(os.environ.get("ILLUSTRATOR_INSTALL", "C:/Program Files/Adobe/Adobe Illustrator 2026"))
@@ -978,6 +991,141 @@ def illustrator_close_document(document: str, discard_changes: bool = False) -> 
     """Close exactly one document. Dirty documents require explicit discard_changes."""
     with target(document):
         return run("(function(){var d=app.activeDocument;if(!d.saved && !" + ("true" if discard_changes else "false") + ")throw Error('Document has unsaved changes');var n=d.name;d.close(SaveOptions.DONOTSAVECHANGES);return n;})()")
+
+
+def _job_ledger_path() -> Path:
+    configured = os.environ.get("ILLUSTRATOR_JOB_LEDGER")
+    if configured:
+        return Path(configured).resolve()
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "illustrator-local-agent" / "phase1-jobs.sqlite3"
+
+
+def _invoke_vector_plan(script: str) -> str:
+    with apartment():
+        return str(connect().DoJavaScript(script))
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_discover_ops(source_ai: str | None = None) -> dict[str, Any]:
+    """Read the VectorOpPlan v1 schema and optionally fingerprint a saved .ai source without launching Illustrator."""
+    from core.prepress_model import SceneSnapshot
+
+    result = {
+        "schema_version": "1.0",
+        "plan_schema": VectorOpPlan.model_json_schema(by_alias=True),
+        "scene_schema": SceneSnapshot.model_json_schema(by_alias=True),
+        "profiles": {profile: load_profile(profile).model_dump(mode="json") for profile in PROFILE_IDS},
+        "coordinates": "Zero-based artboard, top-left origin, x right and y down. Matrix translation uses plan units. "
+                       "Transform matrices are relative to each item's center. Stroke, type and effect sizes use points.",
+        "identity": "Use a prior artwork step via $ref, or an agent_id stored on its own Note line as agent_id:<id>. "
+                    "A UUID without a persistent alias requires the saved source's original live session.",
+        "publication": "ai_apply_plan reads a saved .ai. It writes one new editable .ai, or one checked .pdf "
+                       "when export_pdfx_preset is the final step.",
+    }
+    if source_ai is not None:
+        source = Path(source_ai)
+        if not source.is_absolute() or source.suffix.lower() != ".ai":
+            raise ToolError("Supply the absolute path of a saved .ai file")
+        token = DiskToken.capture(source)
+        result["source"] = {"document_id": token.path, "expected_revision": token.sha256}
+    return result
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_plan_and_validate(plan: dict, profile: str = "offset_packaging_v1", scene: dict | None = None,
+                         authorized_steps: list[str] | None = None) -> dict[str, Any]:
+    """Dry-run a strict VectorOpPlan without COM or writes. Existing-item operations need a scene inventory."""
+    return validate_plan(plan, profile=profile, scene=scene, authorized_steps=authorized_steps).report()
+
+
+@mcp.tool(annotations={**WRITE, "idempotentHint": True}, structured_output=True)
+async def ai_apply_plan(plan: dict, output_path: str, profile: str = "offset_packaging_v1",
+                        scene: dict | None = None, authorized_steps: list[str] | None = None) -> dict[str, Any]:
+    """Apply a revision-pinned plan to a private Illustrator copy and publish a new file through the job ledger.
+
+    An existing-item scene must carry the plan's document_id and saved SHA-256 revision. A step can
+    change confirmed tooling only when its step_id is explicitly listed in authorized_steps.
+    Poll ai_job_status before retrying a write with an unknown outcome.
+    """
+    validated = validate_plan(plan, profile=profile, scene=scene, authorized_steps=authorized_steps)
+    return await asyncio.to_thread(apply_plan_job, validated, output_path, _job_ledger_path(), _invoke_vector_plan, LOCK)
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_prepress_drc(snapshot: dict | str | None = None, pdf_path: str | None = None,
+                    profile: str = "offset_packaging_v1", proposed_changes: list[dict] | None = None,
+                    authorized_steps: list[str] | None = None) -> dict[str, Any]:
+    """Check a scene inventory or exported PDF against a versioned print work order."""
+    if (snapshot is None) == (pdf_path is None):
+        raise ToolError("Provide one scene snapshot or one exported PDF")
+    if pdf_path is not None:
+        if proposed_changes or authorized_steps:
+            raise ToolError("Tooling edits can only be checked against the source snapshot")
+        return check_pdf(pdf_path, profile)
+    return check_scene(snapshot, profile, proposed_changes=proposed_changes, authorized_steps=authorized_steps)
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_verify_deliverable(pdf_path: str, manifest_path: str | None = None, base_dir: str | None = None,
+                          profile: str = "offset_packaging_v1") -> dict[str, Any]:
+    """Verify PDF/X-4 structures, work-order DRC, and optionally a handoff manifest that covers the PDF."""
+    if base_dir is not None and manifest_path is None:
+        raise ToolError("base_dir is the artifact directory for a handoff manifest")
+    work_order = load_profile(profile)
+    token = DiskToken.capture(pdf_path)
+    pdfx = check_pdfx(token.path, require_bleed=work_order.min_bleed_mm > 0, use_pdfium=True)
+    readable = next((entry["passed"] for entry in pdfx["assertions"] if entry["id"] == "pdf.readable"), False)
+    drc = check_pdf(token.path, work_order) if readable and pdfx["pages"] else None
+    manifest = None
+    if manifest_path is not None:
+        base = Path(base_dir if base_dir is not None else Path(manifest_path).parent).resolve(strict=True)
+        data = read_handoff(manifest_path, base)
+        covered = any((base / entry["path"]).resolve(strict=True) == Path(token.path)
+                      and (entry["sha256"], entry["size"]) == (token.sha256, token.size)
+                      for entry in data["artifacts"])
+        manifest = {"passed": covered, "manifest": data}
+    if DiskToken.capture(pdf_path) != token:
+        raise RevisionConflictError("the deliverable changed during verification")
+    return {"passed": pdfx["passed"] and bool(drc and drc["passed"]) and (manifest is None or manifest["passed"]),
+            "pdf_sha256": token.sha256, "pdfx": pdfx, "drc": drc, "handoff": manifest}
+
+
+@mcp.tool(annotations=WRITE, structured_output=True)
+def ai_embed_pdfx_icc(source_pdf: str, output_pdf: str, icc_profile: str, condition: str, condition_id: str,
+                     registry_name: str = "http://www.color.org", require_bleed: bool = True) -> dict[str, Any]:
+    """Embed a validated real ICC in a new PDF/X-4 file and independently check its decoded stream fingerprint."""
+    return embed_output_intent_icc(source_pdf, output_pdf, icc_profile, condition, condition_id,
+                                   registry_name, require_bleed=require_bleed)
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_render_diff(reference_pdf: str, candidate_pdf: str, page_index: int = 0,
+                   rect: tuple[float, float, float, float] | None = None, dpi: float = 72,
+                   tolerance: int = 0) -> dict[str, Any]:
+    """Render matching PDF pages or top-left-origin regions with PDFium and return RGB difference measurements."""
+    return compare_pdf_pages(reference_pdf, candidate_pdf, page_index=page_index, rect=rect, dpi=dpi,
+                             tolerance=tolerance)
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_job_status(operation_key: str) -> dict[str, Any]:
+    """Read a Phase 1 job and verify the current fingerprint of any published file."""
+    try:
+        job = JobLedger.inspect(_job_ledger_path(), CALLER_SCOPE, operation_key)
+    except (FileNotFoundError, KeyError):
+        return {"found": False, "operation_key": operation_key}
+    return {"found": True, **job_report(job)}
+
+
+@mcp.tool(annotations={**WRITE, "idempotentHint": True}, structured_output=True)
+def ai_job_cancel(operation_key: str) -> dict[str, Any]:
+    """Cancel queued work or request a stop after an in-flight Illustrator call returns."""
+    path = _job_ledger_path()
+    try:
+        JobLedger.inspect(path, CALLER_SCOPE, operation_key)
+    except (FileNotFoundError, KeyError):
+        return {"found": False, "operation_key": operation_key}
+    return {"found": True, **job_report(JobLedger(path).cancel(CALLER_SCOPE, operation_key))}
 
 
 if __name__ == "__main__":

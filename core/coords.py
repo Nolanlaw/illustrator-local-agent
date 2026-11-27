@@ -39,6 +39,19 @@ class Affine:
         x, y = point
         return self.a * x + self.c * y + self.tx, self.b * x + self.d * y + self.ty
 
+    def compose(self, inner: Affine) -> Affine:
+        """Apply inner first, then this matrix."""
+        a, b = self.apply((inner.a, inner.b))
+        c, d = self.apply((inner.c, inner.d))
+        tx, ty = self.apply((inner.tx, inner.ty))
+        return Affine(a - self.tx, b - self.ty, c - self.tx, d - self.ty, tx, ty)
+
+    def minimum_scale(self) -> float:
+        """Return the smallest stretch of a unit vector under the linear map."""
+        largest = (math.hypot(self.a + self.d, self.b - self.c)
+                   + math.hypot(self.a - self.d, self.b + self.c)) / 2
+        return abs(self.a * self.d - self.b * self.c) / largest if largest else 0.0
+
     def inverse(self) -> Affine:
         determinant = self.a * self.d - self.b * self.c
         if not math.isfinite(determinant) or determinant == 0.0:

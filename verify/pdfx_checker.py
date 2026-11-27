@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from pathlib import Path
 from xml.etree import ElementTree
 
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
-from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, IndirectObject, StreamObject
+from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, IndirectObject, NumberObject, StreamObject
+
+from verify.icc_profile import inspect_icc
+from verify.pdfium_runtime import PDFIUM_LOCK
 
 
 PDFX_NAMESPACE = "{http://www.npes.org/pdfx/ns/id/}"
@@ -54,20 +56,9 @@ def _icc_profile(value):
     stream = _resolve(value)
     if not isinstance(stream, StreamObject):
         return None
-    data = stream.get_data()
-    tag_count = int.from_bytes(data[128:132], "big")
-    table_end = 132 + 12 * tag_count
-    valid = (len(data) >= table_end and tag_count > 0 and data[36:40] == b"acsp"
-             and int.from_bytes(data[:4], "big") == len(data))
-    if valid:
-        for index in range(132, table_end, 12):
-            offset = int.from_bytes(data[index + 4:index + 8], "big")
-            size = int.from_bytes(data[index + 8:index + 12], "big")
-            if offset < table_end or not size or offset + size > len(data):
-                valid = False
-                break
-    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            "color_space": data[16:20].decode("ascii", "replace").strip(), "header_and_tag_table_valid": valid}
+    observed = inspect_icc(stream.get_data())
+    observed["pdf_n"] = _resolve(stream.get("/N"))
+    return observed
 
 
 def _box(page, key):
@@ -188,7 +179,11 @@ def check_pdfx(path: str | Path, *, require_bleed: bool = True, use_pdfium: bool
                                         "icc": _icc_profile(intent.get("/DestOutputProfile"))})
             check("OutputIntents.GTS_PDFX", len(intents) == 1, len(intents))
             check("OutputIntents.embedded_icc", bool(intents) and all(
-                intent["icc"] and intent["icc"]["header_and_tag_table_valid"] for intent in intents
+                intent["icc"] and intent["icc"]["header_and_tag_table_valid"]
+                and isinstance(intent["icc"]["pdf_n"], NumberObject)
+                and intent["icc"]["channels"] == intent["icc"]["pdf_n"]
+                and intent["icc"]["profile_class"] in ("prtr", "mntr")
+                for intent in intents
             ), [intent["icc"] for intent in intents])
 
             check("pdf.pages", len(reader.pages) > 0, len(reader.pages))
@@ -212,7 +207,7 @@ def check_pdfx(path: str | Path, *, require_bleed: bool = True, use_pdfium: bool
         try:
             import pypdfium2
 
-            with pypdfium2.PdfDocument(path) as document:
+            with PDFIUM_LOCK, pypdfium2.PdfDocument(path) as document:
                 check("pdfium.page_count", len(pages) > 0 and len(document) == len(pages), len(document))
         except Exception as error:
             check("pdfium.page_count", False, f"{type(error).__name__}: {error}")

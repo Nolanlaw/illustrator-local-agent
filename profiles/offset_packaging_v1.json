@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "offset_packaging_v1",
+  "purpose": "Offset packaging",
+  "min_bleed_mm": 3.0,
+  "min_stroke_pt": 0.25,
+  "max_tac_percent": 300.0,
+  "min_effective_dpi": 300.0,
+  "min_font_pt": null,
+  "require_embedded_fonts": true,
+  "color_spaces": ["CMYK", "GRAY", "SPOT"],
+  "forbid_white_overprint": true,
+  "dieline_layer_hints": ["Dieline", "Die", "Cut", "刀版"],
+  "specialty_spots": {
+    "dieline": {"names": ["Dieline", "Die", "Cut", "CutContour", "刀版"], "overprint": true, "stroke_only": true},
+    "white_ink": {"names": ["White Ink", "Opaque White", "白墨"], "overprint": true, "stroke_only": false},
+    "varnish": {"names": ["Varnish", "Spot UV", "光油"], "overprint": true, "stroke_only": false},
+    "foil": {"names": ["Foil", "Gold Foil", "烫金"], "overprint": true, "stroke_only": false}
+  },
+  "output_intent": {
+    "icc_profile": "JapanColor2001Coated.icc",
+    "condition": "Japan Color 2001 Coated",
+    "condition_id": "JC200103",
+    "preset": "[PDF/X-4:2008 (Japan)]"
+  }
+}

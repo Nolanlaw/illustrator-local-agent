@@ -142,6 +142,14 @@ class JobLedger:
         with closing(self._connect()) as db:
             return self._job(self._read(db, (caller_scope, operation_key)))
 
+    @classmethod
+    def inspect(cls, path: str | Path, caller_scope: str, operation_key: str) -> Job:
+        """Read an existing job without initializing a database or changing its state."""
+        path = Path(path).resolve(strict=True)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+            db.row_factory = sqlite3.Row
+            return cls._job(cls._read(db, (caller_scope, operation_key)))
+
     def start(self, caller_scope: str, operation_key: str) -> Job:
         key = caller_scope, operation_key
         with self._transaction() as db:
