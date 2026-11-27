@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
-import pymupdf
 from mcp.server.mcpserver.exceptions import ToolError
+from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PyPdfError
+from pypdf.generic import DecodedStreamObject, DictionaryObject, IndirectObject, StreamObject
 
 
+BLOCK_SIZE = 65536
 END_STYLES = b"%AI9_EndArtStyles"
 END_STYLE_LIST = b"%AI9_EndArtStyleList"
 PS_NAME = rb"\((?:[^\\(\)\r\n]|\\.)*\)"
@@ -22,21 +26,53 @@ RADIUS = re.compile(rb"^(" + NUMBER + rb") /Real \(radius\) ,", re.M)
 OPACITY = re.compile(rb"(?<!\S)\d+ (" + NUMBER + rb") \d+ \d+ \d+ Xy(?=\s)")
 
 
-def _native_program(document):
-    hits = [xref for xref in range(1, document.xref_length())
-            if not document.xref_is_stream(xref) and "AIPrivateData1" in document.xref_get_keys(xref)]
+@contextmanager
+def _pdf_operation():
+    try:
+        yield
+    except (PyPdfError, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise ToolError(f"Could not read or write the PDF-compatible AI: {error}") from error
+
+
+def _native_program(document: PdfReader):
+    if document.is_encrypted:
+        raise ToolError("An encrypted PDF-compatible AI is not supported")
+    xrefs = {(number, generation) for generation, entries in document.xref.items()
+             for number in entries if number and not document.xref_free_entry.get(generation, {}).get(number)}
+    xrefs.update((number, 0) for number in document.xref_objStm)
+    hits = []
+    for number, generation in sorted(xrefs):
+        obj = document.get_object(IndirectObject(number, generation, document))
+        if isinstance(obj, DictionaryObject) and not isinstance(obj, StreamObject) and "/AIPrivateData1" in obj:
+            hits.append(obj)
     if len(hits) != 1:
         raise ToolError("This AI must have one Illustrator editing stream")
-    xref = hits[0]
-    version = tuple(document.xref_get_key(xref, key)[1] for key in ("ContainerVersion", "CreatorVersion"))
+    private = hits[0]
+    version = tuple(str(private[key]) if key in private else None
+                    for key in ("/ContainerVersion", "/CreatorVersion"))
     if version != ("12", "30"):
         raise ToolError("Use Illustrator 30 to resave this PDF-compatible AI")
-    count = int(document.xref_get_key(xref, "NumBlock")[1])
-    if not 1 <= count <= 4096:
+    count = str(private["/NumBlock"]) if "/NumBlock" in private else ""
+    if not re.fullmatch(r"[0-9]{1,4}", count) or not 1 <= int(count) <= 4096:
         raise ToolError("Unrecognized or oversized Illustrator edit stream")
-    refs = [int(document.xref_get_key(xref, f"AIPrivateData{i}")[1].split()[0]) for i in range(1, count + 1)]
-    chunks = [document.xref_stream(child) for child in refs]
-    if not chunks[0].startswith(b"%!PS-Adobe") or any(len(chunk) != 65536 for chunk in chunks[:-1]):
+
+    refs, chunks = [], []
+    seen = set()
+    for index in range(1, int(count) + 1):
+        key = f"/AIPrivateData{index}"
+        ref = private.get(key)
+        if not isinstance(ref, IndirectObject):
+            raise ToolError(f"Missing or invalid Illustrator editing stream {key}")
+        identity = (ref.idnum, ref.generation)
+        stream = ref.get_object()
+        if identity in seen or not isinstance(stream, StreamObject):
+            raise ToolError(f"Missing, invalid or repeated Illustrator editing stream {key}")
+        if not isinstance(stream, DecodedStreamObject) or "/Filter" in stream:
+            raise ToolError(f"Illustrator editing stream {key} must be uncompressed")
+        seen.add(identity)
+        refs.append(ref)
+        chunks.append(stream.get_data())
+    if not chunks[0].startswith(b"%!PS-Adobe") or any(len(chunk) != BLOCK_SIZE for chunk in chunks[:-1]):
         raise ToolError("Illustrator did not write the expected uncompressed editing stream")
     return refs, b"".join(chunks)
 
@@ -122,13 +158,13 @@ def _report(body):
 
 
 def inspect_appearance(path: Path, marker: str) -> dict:
-    with pymupdf.open(path) as document:
+    with _pdf_operation(), PdfReader(path) as document:
         _, program = _native_program(document)
     return _report(_select_style(program, marker)[2])
 
 
 def patch_appearance(source: Path, candidate: Path, marker: str, style: str, edits, revision: str | None) -> dict:
-    with pymupdf.open(source) as document:
+    with _pdf_operation(), PdfReader(source) as document:
         refs, program = _native_program(document)
         ref, _, body = _select_style(program, marker)
         before = _report(body)
@@ -142,6 +178,9 @@ def patch_appearance(source: Path, candidate: Path, marker: str, style: str, edi
             row, editable = rows[edit.layer_index - 1]
             for key, value in edit.model_dump(exclude_none=True, exclude={"layer_index"}).items():
                 if key not in editable:
+                    if key == "cmyk" and row["kind"] in {"stroke", "fill"}:
+                        raise ToolError(f"Cannot edit color on layer {edit.layer_index} ({row['name']}): "
+                                        "only a single native CMYK K/k color is supported")
                     raise ToolError(f"Cannot edit {key} on layer {edit.layer_index} ({row['name']})")
                 start, end = editable[key]
                 if (start, end) in changes:
@@ -155,7 +194,8 @@ def patch_appearance(source: Path, candidate: Path, marker: str, style: str, edi
         changed = body
         for (start, end), replacement in sorted(changes.items(), reverse=True):
             changed = changed[:start] + replacement + changed[end:]
-        if changed == body:
+        expected = _report(changed)
+        if expected["layers"] == before["layers"]:
             raise ToolError("The requested properties already have these values")
         name = b"(" + style.encode("ascii") + b")"
         new_definition = b"/KnownStyle :\r\n" + name + b" /Name ,\r\n" + changed
@@ -165,7 +205,27 @@ def patch_appearance(source: Path, candidate: Path, marker: str, style: str, edi
         program = program[:start] + name + program[end:]
         program = program.replace(END_STYLES, new_definition + END_STYLES)
         program = program.replace(END_STYLE_LIST, name + b"\r\n" + END_STYLE_LIST)
-        for i, xref in enumerate(refs):
-            document.update_stream(xref, program[i*65536:None if i == len(refs)-1 else (i+1)*65536], compress=False)
-        document.save(candidate, garbage=0)
-    return {"before": before, "expected": _report(changed)}
+        # The full clone keeps Illustrator's opaque objects even when they are
+        # outside the PDF page tree, and writes a conventional cross-reference table.
+        writer = PdfWriter(document, full=True)
+        for index, ref in enumerate(refs):
+            stream = writer.get_object(ref.idnum)
+            if ref.generation != 0 or not isinstance(stream, DecodedStreamObject):
+                raise ToolError("Could not preserve an uncompressed Illustrator editing stream")
+            end = None if index == len(refs) - 1 else (index + 1) * BLOCK_SIZE
+            stream.set_data(program[index * BLOCK_SIZE:end])
+
+        created = False
+        try:
+            with candidate.open("xb") as output:
+                created = True
+                writer.write(output)
+            with PdfReader(candidate) as saved:
+                _, readback = _native_program(saved)
+            if readback != program or _report(_select_style(readback, marker)[2]) != expected:
+                raise ToolError("Candidate readback changed the Illustrator editing stream")
+        except Exception:
+            if created:
+                candidate.unlink(missing_ok=True)
+            raise
+    return {"before": before, "expected": expected}
