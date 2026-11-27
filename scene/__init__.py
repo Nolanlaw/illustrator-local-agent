@@ -1,0 +1,1 @@
+"""Retained Illustrator document snapshots."""

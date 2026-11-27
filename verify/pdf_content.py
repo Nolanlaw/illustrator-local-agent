@@ -91,6 +91,11 @@ class PdfObservations:
     images: list = field(default_factory=list)
     fonts: list = field(default_factory=list)
     partial: set = field(default_factory=set)
+    structure: dict = field(default_factory=lambda: dict.fromkeys((
+        "form_placements", "max_form_depth", "graphics_groups", "clip_operators",
+        "marked_content_blocks", "optional_content_blocks", "path_paint_operators",
+        "text_show_operators", "image_placements",
+    ), 0))
 
 
 COLOR_SETTERS = {
@@ -149,12 +154,12 @@ def _image_tac(image):
     return None
 
 
-def _inspect_image(result, label, image, resources, matrix, *, inline=False):
+def _inspect_image(result, label, image, resources, matrix, *, inline=False, sample=True):
     raw_space = image.get("/CS", image.get("/ColorSpace"))
     space = _ink(raw_space, resources)
     width, height = image.get("/W", image.get("/Width")), image.get("/H", image.get("/Height"))
     tac = None
-    if space.space == "CMYK":
+    if sample and space.space == "CMYK":
         if not inline and isinstance(image, StreamObject) and str(raw_space) == "/DeviceCMYK" and "/Decode" not in image:
             try:
                 tac = _image_tac(image)
@@ -163,9 +168,10 @@ def _inspect_image(result, label, image, resources, matrix, *, inline=False):
         if tac is None:
             result.partial.add(f"{label}: CMYK image samples unavailable for TAC")
     result.images.append((label, width, height, matrix, space, tac))
+    result.structure["image_placements"] += 1
 
 
-def scan_page(page, reader, number: int) -> PdfObservations:
+def scan_page(page, reader, number: int, *, sample_images=True) -> PdfObservations:
     """Walk executed drawing operators, including Form XObject placements."""
     result = PdfObservations()
     user_unit = float(page.user_unit)
@@ -180,6 +186,7 @@ def scan_page(page, reader, number: int) -> PdfObservations:
             label = f"{source}@{index}"
             roles = ()
             if operator == b"q":
+                result.structure["graphics_groups"] += 1
                 stack.append(state)
             elif operator == b"Q":
                 state = stack.pop()
@@ -192,7 +199,14 @@ def scan_page(page, reader, number: int) -> PdfObservations:
             elif operator in COLOR_SETTERS:
                 state = _selected_color(state, operands, operator, resources)
             elif operator in PAINT:
+                result.structure["path_paint_operators"] += 1
                 roles = PAINT[operator]
+            elif operator in (b"W", b"W*"):
+                result.structure["clip_operators"] += 1
+            elif operator in (b"BMC", b"BDC"):
+                result.structure["marked_content_blocks"] += 1
+                if operands and operands[0] == "/OC":
+                    result.structure["optional_content_blocks"] += 1
             elif operator == b"Tf":
                 key, size = operands
                 state = replace(state, font=_dictionary(_dictionary(resources.get("/Font")).get(key)),
@@ -204,6 +218,7 @@ def scan_page(page, reader, number: int) -> PdfObservations:
             elif operator == b"Tm":
                 text_matrix = Affine(*map(float, operands))
             elif operator in TEXT_PAINT:
+                result.structure["text_show_operators"] += 1
                 transform = state.matrix.compose(text_matrix)
                 scale = math.hypot(transform.c, transform.d)
                 font = state.font or {}
@@ -216,13 +231,15 @@ def scan_page(page, reader, number: int) -> PdfObservations:
                 location = f"{label}/{str(operands[0]).lstrip('/')}"
                 subtype = item.get("/Subtype")
                 if subtype == "/Image":
-                    _inspect_image(result, location, item, resources, state.matrix)
+                    _inspect_image(result, location, item, resources, state.matrix, sample=sample_images)
                 elif subtype == "/Form" and isinstance(item, StreamObject):
                     ref = getattr(item, "indirect_reference", None)
                     identity = (ref.idnum, ref.generation) if ref else id(item)
                     if identity in active_forms:
                         raise ValueError(f"Cyclic Form XObject: {location}")
                     active_forms.add(identity)
+                    result.structure["form_placements"] += 1
+                    result.structure["max_form_depth"] = max(result.structure["max_form_depth"], len(active_forms))
                     matrix = Affine(*map(float, _resolve(item.get("/Matrix", [1, 0, 0, 1, 0, 0]))))
                     form_resources = _dictionary(item.get("/Resources")) if "/Resources" in item else resources
                     visit(ContentStream(item, reader), form_resources,
@@ -231,7 +248,8 @@ def scan_page(page, reader, number: int) -> PdfObservations:
                 else:
                     result.partial.add(f"{location}: unsupported or missing XObject")
             elif operator == b"INLINE IMAGE":
-                _inspect_image(result, label, operands["settings"], resources, state.matrix, inline=True)
+                _inspect_image(result, label, operands["settings"], resources, state.matrix,
+                               inline=True, sample=sample_images)
             elif operator == b"sh":
                 shading = _dictionary(_dictionary(resources.get("/Shading")).get(operands[0]))
                 result.paints.append((label, "fill", _ink(shading.get("/ColorSpace"), resources), False, 0))

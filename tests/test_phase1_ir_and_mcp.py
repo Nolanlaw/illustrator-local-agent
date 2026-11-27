@@ -282,8 +282,10 @@ class Phase1MCPTests(unittest.IsolatedAsyncioTestCase):
                     initialized = await session.initialize()
                     self.assertEqual(initialized.server_info.name, "illustrator-local")
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                    self.assertEqual(set(tools), NAMES | PHASE1_TOOLS.keys())
-                    self.assertEqual(len(tools), 26)
+                    phase23 = {"ai_query_scene", "ai_batch_produce", "ai_clean_svg_or_audit_reimport",
+                               "ai_recolor_from_tokens", "ai_native_bridge_status"}
+                    self.assertEqual(set(tools), NAMES | PHASE1_TOOLS.keys() | phase23)
+                    self.assertEqual(len(tools), 31)
                     for name, readonly in PHASE1_TOOLS.items():
                         self.assertEqual(tools[name].annotations.read_only_hint, readonly)
                         self.assertEqual(tools[name].output_schema["type"], "object")
@@ -296,7 +298,14 @@ class Phase1MCPTests(unittest.IsolatedAsyncioTestCase):
 
                     catalog = await call("ai_discover_ops", {})
                     operations = catalog["plan_schema"]["properties"]["ops"]["items"]["discriminator"]["mapping"]
-                    self.assertEqual(len(operations), 12)
+                    self.assertEqual(set(operations), {
+                        "create_rect", "create_ellipse", "create_text", "set_style", "set_overprint",
+                        "set_dieline_lock", "apply_live_effect", "transform_item", "group_items",
+                        "set_clip_mask", "apply_dataset_row", "export_pdfx_preset",
+                        "boolean_pathfinder", "offset_path", "create_repeat", "apply_variable_stroke_profile",
+                        "edit_text_style_ate", "recolor_swatches", "relink_or_embed_image", "image_trace_expand",
+                        "manage_blend_or_envelope",
+                    })
                     self.assertTrue((await call("ai_plan_and_validate", {"plan": plan([rect()])}))["passed"])
                     rejected = await call("ai_apply_plan", {"plan": plan([rect(width=-1)]),
                                                            "output_path": str(root / "bad.ai")})

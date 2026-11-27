@@ -82,6 +82,28 @@ LiveEffect = Annotated[
 ]
 LIVE_EFFECT = TypeAdapter(LiveEffect)
 
+PathfinderMode = Literal["unite", "minus_front", "intersect", "exclude", "divide"]
+BlendEnvelopeMode = Literal["blend_make", "blend_expand", "blend_release",
+                            "envelope_make_top_object", "envelope_expand", "envelope_release"]
+
+# Menu identifiers come from the Illustrator command table. Only these
+# server-owned recipes can reach executeMenuCommand in a compiled plan.
+PATHFINDER_ACTIONS = {
+    "unite": "Live Pathfinder Add",
+    "minus_front": "Live Pathfinder Subtract",
+    "intersect": "Live Pathfinder Intersect",
+    "exclude": "Live Pathfinder Exclude",
+    "divide": "Live Pathfinder Divide",
+}
+BLEND_ENVELOPE_ACTIONS = {
+    "blend_make": "Path Blend Make",
+    "blend_expand": "Path Blend Expand",
+    "blend_release": "Path Blend Release",
+    "envelope_make_top_object": "Make Envelope",
+    "envelope_expand": "Expand Envelope",
+    "envelope_release": "Release Envelope",
+}
+
 
 # These are plug-in identifiers, including the legacy names of three UI effects.
 # Dict keys follow Illustrator's serialized effect data. See the primary examples

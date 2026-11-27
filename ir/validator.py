@@ -12,8 +12,10 @@ from core.dieline import spot_key
 from core.prepress_model import CMYK, Gray, Paint, SceneSnapshot, Spot, is_process_white, parse_scene, selector_key
 from core.wal import request_digest
 from ir.schema import (
-    ApplyDatasetRow, CreateText, CreatesItem, ExportPdfxPreset, GroupItems, SetClipMask, SetDielineLock,
-    SetOverprint, Shape, StepRef, Target, Targeted, TransformItem, VectorOpPlan,
+    ApplyDatasetRow, ApplyOffsetPath, ApplyVariableStrokeProfile, BooleanPathfinder,
+    CreateRepeat, CreateText, CreatesItem, EditTextStyleATE, ExportPdfxPreset, GroupItems,
+    ImageTraceExpand, ManageBlendOrEnvelope, RecolorSwatches, RelinkOrEmbedImage, SetClipMask,
+    SetDielineLock, SetOverprint, Shape, StepRef, Target, Targeted, TransformItem, VectorOpPlan,
 )
 from profiles.loader import PrepressProfile, load_profile
 
@@ -95,9 +97,16 @@ class _Inventory:
         return any(self.protected(other) and (self.within(item, other) or self.within(other, item))
                    for other in self.items.values())
 
+    def consume(self, items):
+        def survives(node):
+            return not any(self.within(node, operand) for operand in items)
+
+        self.items = {key: item for key, item in self.items.items() if survives(item)}
+        self.results = {key: item for key, item in self.results.items() if survives(item)}
+
 
 def _print_style(item: _Item, patch: dict, profile: PrepressProfile, issue):
-    if item.kind not in ("path", "text") and patch.keys() - {"opacity_percent"}:
+    if item.kind not in ("path", "mask", "text") and patch.keys() - {"opacity_percent"}:
         issue("target_kind", "Paint and overprint changes require a path or text frame.")
         return
     for key, value in patch.items():
@@ -125,6 +134,38 @@ def _print_style(item: _Item, patch: dict, profile: PrepressProfile, issue):
                 issue("spot_overprint", f"{ink.name} {role} does not follow the work-order overprint rule.")
     if item.stroke is not None and (item.stroke_width_pt is None or item.stroke_width_pt < profile.min_stroke_pt):
         issue("stroke_width", f"A painted stroke requires at least {profile.min_stroke_pt:g} pt.")
+
+
+def _validate_recolor(step, inventory, profile, authorized, issue):
+    protected_inks = inventory.spots | {
+        spot_key(name) for name in (profile.specialty_spots["dieline"].names
+                                    if "dieline" in profile.specialty_spots else ())
+    }
+    for change in step.changes:
+        color = change.color
+        space = "SPOT" if change.mode == "global_spot" else color.space
+        if space not in profile.color_spaces:
+            issue("color_space", f"{space} swatch is outside the work-order color spaces.")
+        if isinstance(color, CMYK) and change.mode == "swatch" and profile.max_tac_percent is not None:
+            if sum(color.channels) > profile.max_tac_percent + 1e-9:
+                issue("tac", f"{change.name} exceeds the work-order TAC.")
+        if not authorized and (spot_key(change.name) in protected_inks or
+                               isinstance(color, Spot) and spot_key(color.name) in protected_inks):
+            issue("dieline_lock", f"{change.name} uses a protected spot ink.")
+        if change.mode == "global_spot":
+            for member in dict.fromkeys(inventory.items.values()):
+                patch = {}
+                for role in ("fill", "stroke"):
+                    ink = getattr(member, role)
+                    if isinstance(ink, Spot) and spot_key(ink.name) == spot_key(change.name):
+                        patch[role] = ink.model_copy(update={
+                            "name": color.name if isinstance(color, Spot) else ink.name,
+                            "alternate_cmyk": color.alternate_cmyk if isinstance(color, Spot) else color.channels,
+                        })
+                if patch:
+                    if not authorized and inventory.blocks(member):
+                        issue("dieline_lock", f"{change.name} is used by protected artwork.")
+                    _print_style(member, patch, profile, issue)
 
 
 def validate_plan(raw_plan: VectorOpPlan | dict, *, profile="offset_packaging_v1",
@@ -169,7 +210,7 @@ def validate_plan(raw_plan: VectorOpPlan | dict, *, profile="offset_packaging_v1
         def issue(check_id, message):
             result.issue(check_id, message, step_id=step.step_id)
 
-        selectors = (step.items if isinstance(step, GroupItems) else [step.group, step.mask]
+        selectors = (step.items if isinstance(step, (GroupItems, BooleanPathfinder, ManageBlendOrEnvelope)) else [step.group, step.mask]
                      if isinstance(step, SetClipMask) else [step.target] if isinstance(step, Targeted) else [])
         targets = []
         for selector in selectors:
@@ -246,7 +287,7 @@ def validate_plan(raw_plan: VectorOpPlan | dict, *, profile="offset_packaging_v1
                     member.parent = item
         elif isinstance(step, SetClipMask):
             group, mask = targets
-            if group.kind != "group" or mask.kind != "path" or mask.parent is not group:
+            if group.kind != "group" or mask.kind not in ("path", "mask") or mask.parent is not group:
                 issue("clip_target", "The mask must be a path directly inside the clipping group.")
         elif isinstance(step, ApplyDatasetRow):
             if step.step_id not in result.authorized_steps and any(
@@ -260,6 +301,41 @@ def validate_plan(raw_plan: VectorOpPlan | dict, *, profile="offset_packaging_v1
                 issue("output_intent", "Provide a registered PDF/X-4 preset and output intent for this work order.")
             if step.bleed_mm is not None and step.bleed_mm < work_order.min_bleed_mm:
                 issue("bleed", f"Export must use at least {work_order.min_bleed_mm:g} mm bleed.")
+        elif isinstance(step, (BooleanPathfinder, ManageBlendOrEnvelope)):
+            if len({member.parent for member in targets}) != 1:
+                issue("action_parent", "Native action operands must be direct siblings.")
+            elif isinstance(step, BooleanPathfinder) and any(member.kind != "path" for member in targets):
+                issue("target_kind", "Pathfinder requires closed path operands.")
+            elif isinstance(step, ManageBlendOrEnvelope) and len(targets) == 1 and targets[0].kind not in ("group", "other"):
+                issue("target_kind", "Expand/release requires live blend or envelope artwork.")
+            else:
+                item.parent = targets[0].parent
+                if not isinstance(step, BooleanPathfinder) or not step.keep_originals:
+                    inventory.consume(targets)
+        elif isinstance(step, CreateRepeat):
+            item.parent = targets[0].parent
+            targets[0].parent = item
+        elif isinstance(step, ApplyOffsetPath):
+            if item.kind not in ("path", "text", "group"):
+                issue("target_kind", "Offset Path needs a path, text or group.")
+        elif isinstance(step, ApplyVariableStrokeProfile):
+            if item.kind != "path" or item.stroke is None:
+                issue("target_kind", "A variable-width graphic style requires a painted path stroke.")
+        elif isinstance(step, EditTextStyleATE):
+            if item.kind != "text":
+                issue("target_kind", "ATE style edits require a text frame.")
+            if step.character and step.character.size_pt is not None and work_order.min_font_pt is not None:
+                if step.character.size_pt < work_order.min_font_pt:
+                    issue("font_size", f"Text must be at least {work_order.min_font_pt:g} pt.")
+            if step.outline:
+                item.kind = "group"
+        elif isinstance(step, RecolorSwatches):
+            _validate_recolor(step, inventory, work_order, step.step_id in result.authorized_steps, issue)
+        elif isinstance(step, (ImageTraceExpand, RelinkOrEmbedImage)):
+            if item.kind not in ("image", "linked_image"):
+                issue("target_kind", "The operation requires placed or raster image artwork.")
+            if isinstance(step, ImageTraceExpand) or step.mode != "relink":
+                item.kind = "group"
 
         if item is not None:
             inventory.results[step.step_id] = item

@@ -129,14 +129,17 @@ class JobLedger:
         key = caller_scope, operation_key
         digest = request_digest(request)
         with self._transaction() as db:
-            db.execute("""
-                INSERT INTO jobs (caller_scope, operation_key, request_sha256, state)
-                VALUES (?, ?, ?, 'accepted') ON CONFLICT (caller_scope, operation_key) DO NOTHING
-            """, (*key, digest))
-            job = self._job(self._read(db, key))
-            if job.request_sha256 != digest:
-                raise IdempotencyConflictError("The caller already used this operation key for a different request")
-            return job
+            return self._accept(db, key, digest)
+
+    def _accept(self, db, key: tuple[str, str], digest: str) -> Job:
+        db.execute("""
+            INSERT INTO jobs (caller_scope, operation_key, request_sha256, state)
+            VALUES (?, ?, ?, 'accepted') ON CONFLICT (caller_scope, operation_key) DO NOTHING
+        """, (*key, digest))
+        job = self._job(self._read(db, key))
+        if job.request_sha256 != digest:
+            raise IdempotencyConflictError("The caller already used this operation key for a different request")
+        return job
 
     def get(self, caller_scope: str, operation_key: str) -> Job:
         with closing(self._connect()) as db:

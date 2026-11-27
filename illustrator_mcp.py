@@ -29,6 +29,12 @@ from PIL import Image as PillowImage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from illustrator_appearance import inspect_appearance, patch_appearance
 
+from backends.batch_production import BatchRequest, batch_report, produce_native_variant, run_batch, submit_batch
+from backends.design_tokens import recolor_changes
+from backends.native_pipe import HostStateSuspect, NativeBridge, NativeProfile, WindowsPipeTransport
+from backends.recipes import BLEND_ENVELOPE_ACTIONS, PATHFINDER_ACTIONS
+from backends.reimport_cleaner import audit_pdf_reimport, clean_svg
+from core.batch_jobs import BatchLedger
 from core.handoff import read_handoff
 from core.plan_jobs import CALLER_SCOPE, apply_plan_job, job_report
 from core.session import DiskToken, RevisionConflictError
@@ -36,6 +42,7 @@ from core.wal import JobLedger
 from ir.schema import VectorOpPlan
 from ir.validator import validate_plan
 from profiles.loader import PROFILE_IDS, load_profile
+from scene.graph import RetainedScenes, SceneSelector
 from verify.pdfx_checker import check_pdfx
 from verify.pdfx_icc import embed_output_intent_icc
 from verify.prepress_drc import check_pdf, check_scene
@@ -47,6 +54,8 @@ EXECUTABLE = INSTALL / "Support Files/Contents/Windows/Illustrator.exe"
 TYPELIB = INSTALL / "Plug-ins/Extensions/ScriptingSupport.aip"
 LOCK = threading.RLock()
 LOCAL = threading.local()
+SCENES = RetainedScenes()
+NATIVE_BRIDGE = NativeBridge(WindowsPipeTransport(expected_process=EXECUTABLE))
 READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
 spec = importlib.util.spec_from_file_location("illustrator_upstream", ROOT / "vendor/illustrator/illustrator_mcp.py")
@@ -120,6 +129,7 @@ def apartment():
 
 def run(code: str) -> str:
     with apartment():
+        NATIVE_BRIDGE.assert_safe()
         target = getattr(LOCAL, "document", None)
         if target is not None:
             target = str(Path(target)) if Path(target).is_absolute() else target
@@ -1002,6 +1012,7 @@ def _job_ledger_path() -> Path:
 
 def _invoke_vector_plan(script: str) -> str:
     with apartment():
+        NATIVE_BRIDGE.assert_safe()
         return str(connect().DoJavaScript(script))
 
 
@@ -1009,11 +1020,15 @@ def _invoke_vector_plan(script: str) -> str:
 def ai_discover_ops(source_ai: str | None = None) -> dict[str, Any]:
     """Read the VectorOpPlan v1 schema and optionally fingerprint a saved .ai source without launching Illustrator."""
     from core.prepress_model import SceneSnapshot
+    from scene.graph import GraphSnapshot
 
     result = {
         "schema_version": "1.0",
         "plan_schema": VectorOpPlan.model_json_schema(by_alias=True),
         "scene_schema": SceneSnapshot.model_json_schema(by_alias=True),
+        "retained_scene_schema": GraphSnapshot.model_json_schema(by_alias=True),
+        "action_recipes": {"boolean_pathfinder": sorted(PATHFINDER_ACTIONS),
+                           "manage_blend_or_envelope": sorted(BLEND_ENVELOPE_ACTIONS)},
         "profiles": {profile: load_profile(profile).model_dump(mode="json") for profile in PROFILE_IDS},
         "coordinates": "Zero-based artboard, top-left origin, x right and y down. Matrix translation uses plan units. "
                        "Transform matrices are relative to each item's center. Stroke, type and effect sizes use points.",
@@ -1110,8 +1125,11 @@ def ai_render_diff(reference_pdf: str, candidate_pdf: str, page_index: int = 0,
 @mcp.tool(annotations=READ, structured_output=True)
 def ai_job_status(operation_key: str) -> dict[str, Any]:
     """Read a Phase 1 job and verify the current fingerprint of any published file."""
+    path = _job_ledger_path()
+    if BatchLedger.is_batch(path, operation_key):
+        return batch_report(path, operation_key)
     try:
-        job = JobLedger.inspect(_job_ledger_path(), CALLER_SCOPE, operation_key)
+        job = JobLedger.inspect(path, CALLER_SCOPE, operation_key)
     except (FileNotFoundError, KeyError):
         return {"found": False, "operation_key": operation_key}
     return {"found": True, **job_report(job)}
@@ -1121,11 +1139,127 @@ def ai_job_status(operation_key: str) -> dict[str, Any]:
 def ai_job_cancel(operation_key: str) -> dict[str, Any]:
     """Cancel queued work or request a stop after an in-flight Illustrator call returns."""
     path = _job_ledger_path()
+    if BatchLedger.is_batch(path, operation_key):
+        BatchLedger(path).cancel_batch(operation_key)
+        return batch_report(path, operation_key)
     try:
         JobLedger.inspect(path, CALLER_SCOPE, operation_key)
     except (FileNotFoundError, KeyError):
         return {"found": False, "operation_key": operation_key}
     return {"found": True, **job_report(JobLedger(path).cancel(CALLER_SCOPE, operation_key))}
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_query_scene(snapshot: dict | None = None, snapshot_path: str | None = None,
+                   selector: SceneSelector | None = None, cursor: str | None = None,
+                   limit: int = 50, revision_etag: str | None = None) -> dict[str, Any]:
+    """Retain one saved scene snapshot and query paginated artwork, layer paths and bounds.
+
+    Provide a snapshot object or a local JSON snapshot path once. Pass the returned
+    revision_etag and next_cursor for subsequent pages with the same selector.
+    Bounding boxes are final-size document points with y increasing downwards.
+    """
+    if snapshot is not None and snapshot_path is not None:
+        raise ToolError("Provide one snapshot object or JSON file")
+    if snapshot_path is not None:
+        path = Path(snapshot_path)
+        if not path.is_absolute() or path.suffix.lower() != ".json" or path.stat().st_size > 64 * 1024 * 1024:
+            raise ToolError("Supply an absolute scene JSON path up to 64 MiB")
+        snapshot = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(snapshot, dict):
+            raise ToolError("A scene snapshot must be a JSON object")
+    if snapshot is not None:
+        graph = SCENES.retain(snapshot)
+    elif revision_etag is not None:
+        graph = SCENES.get(revision_etag)
+    else:
+        raise ToolError("Provide a scene snapshot or retained revision_etag")
+    return graph.query(selector, cursor=cursor, limit=limit, revision_etag=revision_etag)
+
+
+def _produce_variant(task):
+    return produce_native_variant(task, _invoke_vector_plan)
+
+
+@mcp.tool(annotations={**WRITE, "idempotentHint": True}, structured_output=True)
+async def ai_batch_produce(params: BatchRequest | None = None, resume_batch: str | None = None,
+                           queue_only: bool = False) -> dict[str, Any]:
+    """Queue, produce or resume CSV/JSON work and publish a new supplier ZIP.
+
+    Data rows contain variant_id and a native dataset_name by default. Direct
+    bindings can instead map columns to a stable artwork ID and typed text,
+    visibility or image edits. Cancel or read progress using the operation key.
+    """
+    if (params is None) == (resume_batch is None) or (queue_only and resume_batch is not None):
+        raise ToolError("Submit a batch request or resume an existing operation key")
+    path = _job_ledger_path()
+    if resume_batch is not None:
+        if not BatchLedger.is_batch(path, resume_batch):
+            raise ToolError("No batch has that operation key")
+        NATIVE_BRIDGE.assert_safe()
+        return await asyncio.to_thread(run_batch, path, resume_batch, _produce_variant, resume=True, host_lock=LOCK)
+    if not queue_only:
+        NATIVE_BRIDGE.assert_safe()
+    return await asyncio.to_thread(submit_batch, params, path, _produce_variant, queue_only=queue_only, host_lock=LOCK)
+
+
+@mcp.tool(annotations=WRITE, structured_output=True)
+def ai_clean_svg_or_audit_reimport(mode: Literal["clean_svg", "audit_pdf"], source_path: str,
+                                 output_path: str | None = None, supplier_pdf: str | None = None,
+                                 unit: Literal["pt", "mm"] = "pt") -> dict[str, Any]:
+    """Clean SVG geometry and retain text, or audit two PDFs without changing them.
+
+    SVG without an output path and audit_pdf are read-only. A supplied SVG output
+    path publishes a new editable SVG. audit_pdf requires the reference and supplier PDF.
+    """
+    if mode == "clean_svg" and supplier_pdf is None:
+        return clean_svg(source_path, output_path, unit=unit)
+    if mode == "audit_pdf" and supplier_pdf is not None and output_path is None:
+        return audit_pdf_reimport(source_path, supplier_pdf)
+    raise ToolError("Use SVG with an optional new output, or two read-only PDFs")
+
+
+@mcp.tool(annotations={**WRITE, "idempotentHint": True}, structured_output=True)
+async def ai_recolor_from_tokens(source_ai: str, expected_revision: str, operation_key: str,
+                                output_path: str, tokens: str | dict, mapping: dict[str, str],
+                                global_spots: list[str] | None = None, profile: str = "offset_packaging_v1",
+                                scene: dict | None = None, authorize_dieline_changes: bool = False,
+                                artboard_index: int = 0) -> dict[str, Any]:
+    """Apply JSON/CSS color tokens to named swatches on a saved private AI copy.
+
+    Solid swatch replacements also change matching solid artwork paints. Explicit
+    global spots retain their native spot identity and per-object tints.
+    """
+    changes = recolor_changes(tokens, mapping, global_spots or ())
+    step = "recolor"
+    plan = {"schema_version": "1.0", "document_id": source_ai, "expected_revision": expected_revision,
+            "operation_key": operation_key, "unit": "pt", "artboard_index": artboard_index,
+            "ops": [{"op": "recolor_swatches", "step_id": step, "changes": changes}]}
+    validated = validate_plan(plan, profile=profile, scene=scene,
+                              authorized_steps=[step] if authorize_dieline_changes else None)
+    NATIVE_BRIDGE.assert_safe()
+    return await asyncio.to_thread(apply_plan_job, validated, output_path, _job_ledger_path(), _invoke_vector_plan, LOCK)
+
+
+@mcp.tool(annotations=READ, structured_output=True)
+def ai_native_bridge_status() -> dict[str, Any]:
+    """Probe the local .aip wire version, ABI evidence and Tier 2 fallback without launching Illustrator."""
+    configured = os.environ.get("ILLUSTRATOR_NATIVE_PROFILE")
+    profile = None
+    invalid = False
+    if configured:
+        try:
+            path = Path(configured)
+            if not path.is_absolute() or path.stat().st_size > 65536:
+                raise ValueError("Use a local ABI profile JSON file up to 64 KiB")
+            profile = NativeProfile.model_validate_json(path.read_bytes())
+        except (OSError, ValueError):
+            invalid = True
+    result = NATIVE_BRIDGE.status(profile)
+    if invalid and not result["host_state_suspect"]:
+        result["profile_error"] = "Configured ABI profile is invalid"
+    result["compatibility_backend"] = "com_extendscript"
+    return result
 
 
 if __name__ == "__main__":

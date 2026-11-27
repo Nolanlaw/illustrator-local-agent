@@ -332,6 +332,8 @@
         return result;
     }
 
+    /* PHASE23_FUNCTIONS */
+
     function edit(step) {
         var item = step.target ? resolve(step.target) : null, result = item, group, mask, o, j, attrs;
         if (item) guard(item);
@@ -427,7 +429,9 @@
         case "export_pdfx_preset":
             break;
         default:
-            throw Error("Unknown compiled operation");
+            if (typeof phase23Edit !== "function") throw Error("Unknown compiled operation");
+            result = phase23Edit(step, item);
+            break;
         }
         if (result) {
             if (step.name != null) result.name = step.name;
@@ -469,7 +473,7 @@
         ownsDraft = true;
     }
 
-    function saveDraft(pdf) {
+    function saveDraft(pdf, outputPath) {
         var options, bleed;
         if (pdf) {
             if (!contains(app.PDFPresetsList, pdf.preset)) throw Error("PDF preset is not installed: " + pdf.preset);
@@ -488,7 +492,7 @@
             options = new IllustratorSaveOptions();
             options.pdfCompatible = true;
         }
-        draft.saveAs(new File(cfg.output), options);
+        draft.saveAs(new File(outputPath || cfg.output), options);
     }
 
     try {
@@ -519,6 +523,7 @@
             if (step.target) prebind(step.target);
             if (step.group) { prebind(step.group); prebind(step.mask); }
             if (step.items) for (j = 0; j < step.items.length; j++) prebind(step.items[j]);
+            if (step.bindings) for (j = 0; j < step.bindings.length; j++) prebind(step.bindings[j].target);
         }
         for (i = 0; i < cfg.steps.length; i++) {
             stepName = cfg.steps[i].step_id;
@@ -543,8 +548,19 @@
                 }
             }
         }
+        var delivery = null;
+        if (cfg.batch_pdf) {
+            stepName = "read_back_variant";
+            delivery = batchInventory();
+            stepName = "export_print_pdf";
+            saveDraft(cfg.batch_pdf, cfg.batch_pdf.path);
+        }
         report = {"ok": true, "steps": savedSteps, "reopened_ai": !pdf,
                   "scale_factor": scale, "illustrator_version": String(app.version)};
+        if (delivery) {
+            report.links = delivery.links;
+            report.fonts = delivery.fonts;
+        }
     } catch (error) {
         report = {"ok": false, "failed_step": stepName, "error": errorMessage(error), "rolled_back": !draft || ownsDraft};
     } finally {

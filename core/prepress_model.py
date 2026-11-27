@@ -173,4 +173,18 @@ def parse_scene(value: SceneSnapshot | dict | str | bytes) -> SceneSnapshot:
         return value
     if isinstance(value, (str, bytes)):
         value = json.loads(value)
-    return SceneSnapshot.model_validate_json(json.dumps(value, allow_nan=False))
+    encoded = json.dumps(value, allow_nan=False)
+    # Preserve the Phase 1 canonical representation for legacy inventories.
+    if isinstance(value, dict):
+        boards = value.get("artboards")
+        items = value.get("items")
+        if (isinstance(boards, list) and any(isinstance(board, dict) and {"name", "bounds"} & board.keys()
+                                             for board in boards)
+                or isinstance(items, list) and any(isinstance(item, dict) and (
+                    {"human_name", "layer_path", "bounds", "artboard_index", "artboard_indices", "opacity_percent"} & item.keys()
+                    or item.get("kind") in ("linked_image", "mask")
+                ) for item in items)):
+            from scene.graph import GraphSnapshot
+
+            return GraphSnapshot.model_validate_json(encoded)
+    return SceneSnapshot.model_validate_json(encoded)

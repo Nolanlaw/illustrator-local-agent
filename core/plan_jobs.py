@@ -13,7 +13,7 @@ from pypdf import PdfReader
 from core.session import DiskToken, RevisionConflictError, destination_path
 from core.wal import Job, JobLedger, JobState, InvalidTransitionError
 from ir.compiler import compile_plan
-from ir.schema import ExportPdfxPreset
+from ir.schema import ExportPdfxPreset, RelinkOrEmbedImage
 from ir.validator import PlanValidation
 from verify.pdfx_icc import embed_output_intent_icc, resolve_icc_profile
 from verify.prepress_drc import check_pdf
@@ -100,6 +100,8 @@ def apply_plan_job(validated: PlanValidation, output_path: str, ledger_path: Pat
                 raise RevisionConflictError("the saved source SHA-256 differs from expected_revision")
             if final.exists() or final.is_symlink():
                 raise FileExistsError(f"Output already exists: {final}")
+            inputs = [DiskToken.capture(step.path) for step in plan.ops
+                      if isinstance(step, RelinkOrEmbedImage) and step.path]
             recipe = (pdf_step.output_intent or work_order.output_intent) if pdf_step else None
             icc = resolve_icc_profile(recipe.icc_profile) if recipe else None
             directory = Path(tempfile.mkdtemp(prefix=".illustrator-plan-", dir=final.parent))
@@ -153,6 +155,8 @@ def apply_plan_job(validated: PlanValidation, output_path: str, ledger_path: Pat
                         raise ValueError("Illustrator did not reopen a readable, PDF-compatible AI")
             if DiskToken.capture(source.path) != source:
                 raise RevisionConflictError("the source changed before publication")
+            if any(DiskToken.capture(asset.path) != asset for asset in inputs):
+                raise RevisionConflictError("a relinked source image changed before publication")
             ledger.mark_verified(*key)
             retain = True
             job = ledger.publish(*key)
