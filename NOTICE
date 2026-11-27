@@ -1,0 +1,11 @@
+Illustrator Local Agent
+Copyright 2026 Nolanlaw
+
+This product is licensed under the Apache License, Version 2.0.
+It is an independent open-source project and is not affiliated with, endorsed by,
+or sponsored by Adobe Inc. Adobe and Adobe Illustrator are registered trademarks
+or trademarks of Adobe Inc. in the United States and/or other countries.
+
+This repository retains vendored MIT-licensed upstream components under
+vendor/illustrator/ with their original copyright and license notices intact.
+See THIRD_PARTY_NOTICES.md and SBOM.json for full dependency attributions.
